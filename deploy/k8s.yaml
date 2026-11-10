@@ -1,0 +1,104 @@
+# k8s-http-proxy 部署清单
+# 使用方式（按内网 registry 修改 image 后）：
+#   kubectl apply -f deploy/k8s.yaml
+#
+# 部署后，LB 会分到一个地址/端口，内网调用方通过
+#   http://<LB地址>:8080/{namespace}/{service}/{port}/...
+# 访问集群内服务。白名单在下方 ConfigMap 中维护，修改后约 1 分钟内
+# 自动生效（ConfigMap 卷同步 + 10s 轮询），无需重启 Pod。
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: http-gateway-config
+  labels:
+    app: http-gateway
+data:
+  config.json: |
+    {
+      "allowAll": false,
+      "allowNamespaces": ["stg1", "dev"]
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: http-gateway
+  labels:
+    app: http-gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: http-gateway
+  template:
+    metadata:
+      labels:
+        app: http-gateway
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      # 短名 {svc}.{ns} 寻址依赖 ClusterFirst 的 DNS search 补全，勿改。
+      dnsPolicy: ClusterFirst
+      containers:
+        - name: gateway
+          image: registry-cn-hf-13f.septnet.cn/septnet/k8s-http-proxy:0.1.0
+          args:
+            - -addr
+            - :8080
+            - -config
+            - /etc/k8s-http-proxy/config.json
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - name: config
+              mountPath: /etc/k8s-http-proxy
+              readOnly: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: config
+          configMap:
+            name: http-gateway-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: http-gateway
+  labels:
+    app: http-gateway
+spec:
+  type: LoadBalancer
+  selector:
+    app: http-gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

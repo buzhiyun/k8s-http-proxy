@@ -1,0 +1,4 @@
+{
+  "allowAll": false,
+  "allowNamespaces": ["stg1", "prod"]
+}
