@@ -5,7 +5,7 @@
 
 REGISTRY ?= registry.example.internal
 IMAGE    ?= $(REGISTRY)/k8s-http-proxy
-TAG      ?= 0.1.0
+TAG      ?= 0.2.0
 BIN      := bin/gateway
 KUBECTL  ?= kubectl
 

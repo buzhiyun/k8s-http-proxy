@@ -46,7 +46,7 @@ spec:
       dnsPolicy: ClusterFirst
       containers:
         - name: gateway
-          image: registry-cn-hf-13f.septnet.cn/septnet/k8s-http-proxy:0.1.0
+          image: registry-cn-hf-13f.septnet.cn/septnet/k8s-http-proxy:0.2.0
           args:
             - -addr
             - :8080

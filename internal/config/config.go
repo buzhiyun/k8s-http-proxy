@@ -4,7 +4,8 @@
 //
 //	{
 //	  "allowAll": false,
-//	  "allowNamespaces": ["stg1", "prod"]
+//	  "allowNamespaces": ["stg1", "prod"],
+//	  "corsAllowOrigins": ["https://console.example.intra"]
 //	}
 package config
 
@@ -25,6 +26,10 @@ type Config struct {
 	AllowAll bool `json:"allowAll"`
 	// AllowNamespaces 是允许经网关访问的 namespace 列表。
 	AllowNamespaces []string `json:"allowNamespaces"`
+	// CORSAllowOrigins 是允许跨域访问网关的 Origin 列表（如
+	// "https://console.example.intra"）；"*" 表示放行任意 Origin。
+	// 为空（缺省）表示不启用 CORS 控制，后端自身的 CORS 头原样透传。
+	CORSAllowOrigins []string `json:"corsAllowOrigins"`
 }
 
 // Allowed 判断 namespace 是否放行。nil 接收者（配置未加载）一律拒绝（fail closed）。
@@ -36,6 +41,24 @@ func (c *Config) Allowed(namespace string) bool {
 		return true
 	}
 	return slices.Contains(c.AllowNamespaces, namespace)
+}
+
+// CORSEnabled 表示是否启用 CORS 控制（corsAllowOrigins 非空）。
+// 未启用时跨域请求不做任何处理，后端自身的 CORS 头原样透传。
+func (c *Config) CORSEnabled() bool {
+	return c != nil && len(c.CORSAllowOrigins) > 0
+}
+
+// CORSAllowed 判断 origin 是否允许跨域访问。第二个返回值表示是否按
+// 通配 "*" 回应（此时不能带凭证）；未启用时一律返回 (false, false)。
+func (c *Config) CORSAllowed(origin string) (allowed, wildcard bool) {
+	if c == nil || origin == "" {
+		return false, false
+	}
+	if slices.Contains(c.CORSAllowOrigins, "*") {
+		return true, true
+	}
+	return slices.Contains(c.CORSAllowOrigins, origin), false
 }
 
 // Store 负责加载配置文件并以原子方式发布当前配置。
@@ -75,6 +98,7 @@ func (s *Store) Load() error {
 	s.logger.Info("config loaded",
 		"allowAll", c.AllowAll,
 		"allowNamespaces", fmt.Sprint(c.AllowNamespaces),
+		"corsAllowOrigins", fmt.Sprint(c.CORSAllowOrigins),
 	)
 	return nil
 }

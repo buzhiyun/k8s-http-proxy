@@ -33,6 +33,24 @@ http://gw.example.intra:8080/stg1/svc-a/8080/api/users
 namespace 白名单（fail closed）：白名单外的 namespace 一律 404，配置未加载时拒绝一切。
 `/kube-system` 等系统 namespace 不应出现在白名单中。
 
+## 跨域（CORS）控制
+
+`corsAllowOrigins` 控制是否允许浏览器跨域访问网关后的服务：
+
+```json
+{
+  "allowAll": false,
+  "allowNamespaces": ["stg1", "prod"],
+  "corsAllowOrigins": ["https://console.example.intra"]
+}
+```
+
+- **缺省 / 空列表**：不启用，网关不做任何跨域处理，后端自身的 CORS 头原样透传（后端自己决定）
+- **具体 Origin 列表**：网关接管——名单内 Origin 的预检（OPTIONS）由网关直接放行应答，实际响应写入 `Access-Control-Allow-Origin`（回显 Origin）与 `Access-Control-Allow-Credentials: true`，并剥离后端冲突的 CORS 头；名单外 Origin 预检返回 403，实际请求虽仍转发但剥离后端放行头，由浏览器拦截（后端无权越过名单放行）
+- **`"*"`**：放行任意 Origin，以 `Access-Control-Allow-Origin: *` 回应（按浏览器规范不带凭证）
+
+修改后随白名单一起热加载，无需重启。
+
 ## 快速开始（本地）
 
 ```sh
@@ -104,4 +122,4 @@ go test ./...
 ```
 
 覆盖：路径解析与非法输入、前缀剥离、头透传、白名单 fail-closed、
-DNS NXDOMAIN → 404、WebSocket 升级 echo 往返、配置热加载。
+CORS 预检/覆盖/拒绝/透传、DNS NXDOMAIN → 404、WebSocket 升级 echo 往返、配置热加载。

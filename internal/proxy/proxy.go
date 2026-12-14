@@ -7,6 +7,7 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -97,10 +98,24 @@ type DialFunc func(t Target) (scheme, host string)
 // AllowFunc 判断 namespace 是否在白名单内。
 type AllowFunc func(namespace string) bool
 
+// CORSDecision 是网关对某次跨域请求的判定。
+type CORSDecision struct {
+	// Active 表示是否启用 CORS 控制；false 时后端自身的 CORS 头透传。
+	Active bool
+	// Allowed 表示该 Origin 是否放行。
+	Allowed bool
+	// Wildcard 表示放行时是否以 "*" 回应（否则回显具体 Origin）。
+	Wildcard bool
+}
+
+// CORSFunc 就给定 Origin 给出跨域判定；nil 等价于恒为未启用。
+type CORSFunc func(origin string) CORSDecision
+
 // HandlerOptions 配置转发处理器。
 type HandlerOptions struct {
 	Dial            DialFunc
 	Allow           AllowFunc
+	CORS            CORSFunc // 跨域控制（nil = 不控制）
 	Logger          *slog.Logger
 	Observer        Observer
 	PlainTransport  http.RoundTripper // 普通 HTTP 请求（有超时回收）
@@ -135,9 +150,10 @@ func NewHandler(opts HandlerOptions) *Handler {
 	}
 	h := &Handler{opts: opts}
 	h.rp = &httputil.ReverseProxy{
-		Rewrite:      h.rewrite,
-		Transport:    dualTransport{plain: plain, stream: stream},
-		ErrorHandler: h.errorHandler,
+		Rewrite:        h.rewrite,
+		Transport:      dualTransport{plain: plain, stream: stream},
+		ModifyResponse: h.modifyResponse,
+		ErrorHandler:   h.errorHandler,
 	}
 	return h
 }
@@ -160,25 +176,53 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 跨域判定：仅当 CORS 控制启用且请求携带 Origin 时才接管。
+	var cors *corsInfo
+	if h.opts.CORS != nil {
+		if origin := r.Header.Get("Origin"); origin != "" {
+			d := h.opts.CORS(origin)
+			if d.Active {
+				cors = &corsInfo{origin: origin, allowed: d.Allowed, wildcard: d.Wildcard}
+			}
+		}
+	}
+
 	// 去掉三段前缀，后端只看到 Rest。
 	r.URL.Path = t.Rest
 	r.URL.RawPath = ""
 
-	ri := requestInfo{target: t, originalPath: originalPath}
+	ri := requestInfo{target: t, originalPath: originalPath, cors: cors}
 	ctx := context.WithValue(r.Context(), requestInfoKey{}, ri)
 	rec := &statusRecorder{ResponseWriter: w}
-	h.rp.ServeHTTP(rec, r.WithContext(ctx))
 
-	duration := time.Since(start)
+	// 预检请求（OPTIONS + Access-Control-Request-Method）不透传后端，
+	// 由网关直接应答；被拒时也由网关应答，后端无权放行名单外的 Origin。
+	if cors != nil && isPreflight(r) {
+		if cors.allowed {
+			h.servePreflight(rec, r, cors)
+			h.logAccess(r, originalPath, t, rec.status, time.Since(start))
+		} else {
+			h.fail(rec, r, http.StatusForbidden, "cross-origin not allowed: "+cors.origin)
+			h.observe(t, http.StatusForbidden, 0)
+		}
+		return
+	}
+
+	h.rp.ServeHTTP(rec, r.WithContext(ctx))
+	h.logAccess(r, originalPath, t, rec.status, time.Since(start))
+}
+
+// logAccess 记访问日志并上报指标。
+func (h *Handler) logAccess(r *http.Request, path string, t Target, status int, d time.Duration) {
 	h.opts.Logger.Info("access",
 		"method", r.Method,
-		"path", originalPath,
+		"path", path,
 		"target", t.String(),
-		"status", rec.status,
-		"duration_ms", duration.Milliseconds(),
+		"status", status,
+		"duration_ms", d.Milliseconds(),
 		"remote", r.RemoteAddr,
 	)
-	h.observe(t, rec.status, duration)
+	h.observe(t, status, d)
 }
 
 func (h *Handler) rewrite(pr *httputil.ProxyRequest) {
@@ -244,14 +288,81 @@ func (h *Handler) observe(t Target, status int, d time.Duration) {
 	}
 }
 
-// requestInfo 通过 context 传递给 rewrite / errorHandler，
-// 保证错误路径上仍能拿到原始请求路径与转发目标。
+// requestInfo 通过 context 传递给 rewrite / errorHandler / modifyResponse，
+// 保证错误路径上仍能拿到原始请求路径、转发目标与跨域判定。
 type requestInfo struct {
 	target       Target
 	originalPath string
+	cors         *corsInfo
 }
 
 type requestInfoKey struct{}
+
+// corsInfo 是网关对单个请求的跨域判定（nil = 未接管，透传后端 CORS 头）。
+type corsInfo struct {
+	origin   string
+	allowed  bool
+	wildcard bool
+}
+
+// isPreflight 判断是否为 CORS 预检请求。
+func isPreflight(r *http.Request) bool {
+	return r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != ""
+}
+
+// servePreflight 直接应答预检请求，不透传后端。
+func (h *Handler) servePreflight(rec *statusRecorder, r *http.Request, ci *corsInfo) {
+	h.setCORSHeaders(rec.Header(), ci)
+	if m := r.Header.Get("Access-Control-Request-Method"); m != "" {
+		rec.Header().Set("Access-Control-Allow-Methods", m)
+	}
+	if hs := r.Header.Get("Access-Control-Request-Headers"); hs != "" {
+		rec.Header().Set("Access-Control-Allow-Headers", hs)
+	}
+	rec.Header().Set("Access-Control-Max-Age", "86400")
+	rec.WriteHeader(http.StatusNoContent)
+}
+
+// corsManagedHeaders 是网关接管时从后端响应剥离的 CORS 头，
+// 避免与网关写入的值重复或冲突（重复的 Allow-Origin 会被浏览器判错）。
+// Access-Control-Expose-Headers 不在列表中：仅声明额外可见响应头，
+// 与网关的放行判定不冲突，保留后端自定义能力。
+var corsManagedHeaders = []string{
+	"Access-Control-Allow-Origin",
+	"Access-Control-Allow-Methods",
+	"Access-Control-Allow-Headers",
+	"Access-Control-Allow-Credentials",
+	"Access-Control-Max-Age",
+}
+
+// modifyResponse 在网关接管跨域时改写后端响应头。
+func (h *Handler) modifyResponse(res *http.Response) error {
+	ri, _ := res.Request.Context().Value(requestInfoKey{}).(requestInfo)
+	if ri.cors == nil {
+		return nil // 未接管：后端自身的 CORS 头原样透传。
+	}
+	for _, k := range corsManagedHeaders {
+		res.Header.Del(k)
+	}
+	if ri.cors.allowed {
+		h.setCORSHeaders(res.Header, ri.cors)
+	} else {
+		// 名单外 Origin：剥离后端的放行头，由浏览器执行拦截。
+		res.Header.Add("Vary", "Origin")
+	}
+	return nil
+}
+
+// setCORSHeaders 写入实际响应的 CORS 头（预检复用同一方法）。
+func (h *Handler) setCORSHeaders(hdr http.Header, ci *corsInfo) {
+	if ci.wildcard {
+		hdr.Set("Access-Control-Allow-Origin", "*")
+		return
+	}
+	hdr.Set("Access-Control-Allow-Origin", ci.origin)
+	hdr.Set("Access-Control-Allow-Credentials", "true")
+	hdr.Add("Vary", "Origin")
+}
 
 // statusRecorder 记录最终响应状态码（供日志与指标）。
 type statusRecorder struct {
@@ -268,6 +379,17 @@ func (r *statusRecorder) Flush() {
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+// Hijack 透传底层连接劫持。ReverseProxy 的 101 升级路径要求
+// ResponseWriter 实现 http.Hijacker，不透传会导致所有 WebSocket
+// 请求 502（"non-Hijacker ResponseWriter"）。
+func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := r.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("underlying ResponseWriter does not support Hijack")
+	}
+	return hj.Hijack()
 }
 
 // dualTransport 按请求头选择传输：带 Upgrade 语义的请求走无超时通道，

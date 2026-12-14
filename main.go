@@ -45,8 +45,13 @@ func main() {
 
 	reg := metrics.NewRegistry()
 	proxyHandler := proxy.NewHandler(proxy.HandlerOptions{
-		Dial:     proxy.DefaultDial(),
-		Allow:    func(ns string) bool { return store.Current().Allowed(ns) },
+		Dial:  proxy.DefaultDial(),
+		Allow: func(ns string) bool { return store.Current().Allowed(ns) },
+		CORS: func(origin string) proxy.CORSDecision {
+			cfg := store.Current()
+			allowed, wildcard := cfg.CORSAllowed(origin)
+			return proxy.CORSDecision{Active: cfg.CORSEnabled(), Allowed: allowed, Wildcard: wildcard}
+		},
 		Logger:   logger,
 		Observer: reg,
 	})

@@ -1,4 +1,5 @@
 {
   "allowAll": false,
-  "allowNamespaces": ["stg1", "prod"]
+  "allowNamespaces": ["stg1", "prod"],
+  "corsAllowOrigins": []
 }

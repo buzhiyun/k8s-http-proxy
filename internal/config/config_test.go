@@ -29,6 +29,43 @@ func TestAllowed(t *testing.T) {
 	}
 }
 
+func TestCORS(t *testing.T) {
+	var nilCfg *Config
+	if nilCfg.CORSEnabled() {
+		t.Error("nil config must be CORS-inactive")
+	}
+	if allowed, wildcard := nilCfg.CORSAllowed("https://x"); allowed || wildcard {
+		t.Error("nil config must deny every origin")
+	}
+
+	off := &Config{}
+	if off.CORSEnabled() {
+		t.Error("empty corsAllowOrigins must be CORS-inactive")
+	}
+	if allowed, wildcard := off.CORSAllowed("https://x"); allowed || wildcard {
+		t.Error("empty corsAllowOrigins must deny every origin")
+	}
+
+	specific := &Config{CORSAllowOrigins: []string{"https://a.example", "https://b.example"}}
+	if !specific.CORSEnabled() {
+		t.Error("non-empty list must be enabled")
+	}
+	if allowed, wildcard := specific.CORSAllowed("https://a.example"); !allowed || wildcard {
+		t.Errorf("listed origin = (%v,%v), want (true,false)", allowed, wildcard)
+	}
+	if allowed, _ := specific.CORSAllowed("https://evil.example"); allowed {
+		t.Error("unlisted origin must be denied")
+	}
+	if allowed, _ := specific.CORSAllowed(""); allowed {
+		t.Error("empty origin must be denied")
+	}
+
+	wild := &Config{CORSAllowOrigins: []string{"https://a.example", "*"}}
+	if allowed, wildcard := wild.CORSAllowed("https://anything.example"); !allowed || !wildcard {
+		t.Errorf("with \"*\" = (%v,%v), want (true,true)", allowed, wildcard)
+	}
+}
+
 func quietLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
@@ -45,7 +82,9 @@ func writeConfig(t *testing.T, path, content string, mtime time.Time) {
 
 func TestLoad(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
-	writeConfig(t, path, `{"allowAll": false, "allowNamespaces": ["stg1"]}`, time.Now())
+	writeConfig(t, path,
+		`{"allowAll": false, "allowNamespaces": ["stg1"], "corsAllowOrigins": ["https://a.example"]}`,
+		time.Now())
 
 	s := NewStore(path, quietLogger())
 	if s.Loaded() {
@@ -59,6 +98,9 @@ func TestLoad(t *testing.T) {
 	}
 	if !s.Current().Allowed("stg1") || s.Current().Allowed("prod") {
 		t.Error("unexpected allowlist state")
+	}
+	if allowed, wildcard := s.Current().CORSAllowed("https://a.example"); !allowed || wildcard {
+		t.Errorf("corsAllowOrigins not loaded: (%v,%v), want (true,false)", allowed, wildcard)
 	}
 }
 
